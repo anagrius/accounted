@@ -44,6 +44,7 @@ import {
   type PersonApprovalOrderRow,
 } from '@/lib/payments/orders/person-approval'
 import { APPROVAL_NOTE_MAX_LENGTH, ApprovalNoteSchema } from '@/lib/payments/orders/approval-note'
+import { NO_ENDING, paymentOrderEndings, type PaymentOrderEnding } from '@/lib/payments/orders/order-ending'
 import { preparePaymentOrders } from '@/lib/payments/orders/prepare'
 import { prepareSkattekontoPaymentOrder } from '@/lib/payments/orders/prepare-skattekonto'
 import { refineSkattekontoSource, SKATTEKONTO_SOURCE_FIELDS, toSkattekontoSource } from '@/lib/payments/orders/skattekonto-sources'
@@ -141,6 +142,21 @@ export const OrderOut = z.object({
   signed_at: z.string().nullable(),
   executed_at: z.string().nullable(),
   cancelled_at: z.string().nullable(),
+  cancelled_by: z
+    .enum(['person', 'bank', 'accounted'])
+    .nullable()
+    .describe(
+      'On a cancelled order, who cancelled it. person: a user of the company, in Accounted or through an API key or agent; ' +
+        'provider_status CANC then only confirms the cancel. bank: the bank closed it unasked. accounted: no longer needed ' +
+        '(invoice closed, draft replaced, salary run recalled). null on other statuses, or when the history does not say.',
+    ),
+  last_signing_failure: z
+    .object({
+      code: z.string().describe('The bank\'s code, verbatim. SCA_FAILED: the bank gave no reason. SIGNING_ABANDONED: nobody finished the BankID.'),
+      at: z.string(),
+    })
+    .nullable()
+    .describe('The order\'s latest BankID signing, when it ended without a signature and none has started since; null otherwise.'),
   matched_at: z.string().nullable().describe('When the bank debit was matched to the invoice, which settles the order.'),
   created_at: z.string(),
   updated_at: z.string(),
@@ -233,8 +249,11 @@ function payeeLabel(row: OrderSelectRow): string {
   }
 }
 
-/** An order row (with or without its invoice join) in the door's shape. */
-export function toOrderOut(row: OrderSelectRow): OrderOutT {
+/**
+ * An order row (with or without its invoice join) in the door's shape.
+ * ending: what the order's history says (paymentOrderEndings); a new draft has none.
+ */
+export function toOrderOut(row: OrderSelectRow, ending: PaymentOrderEnding = NO_ENDING): OrderOutT {
   const invoice = row.supplier_invoice ?? null
   const supplier = invoice ? (Array.isArray(invoice.supplier) ? invoice.supplier[0] ?? null : invoice.supplier) : null
   const signing = Array.isArray(row.signing) ? (row.signing[0] ?? null) : (row.signing ?? null)
@@ -266,6 +285,8 @@ export function toOrderOut(row: OrderSelectRow): OrderOutT {
     signed_at: row.signed_at ?? null,
     executed_at: row.executed_at ?? null,
     cancelled_at: row.cancelled_at ?? null,
+    cancelled_by: ending.cancelled_by,
+    last_signing_failure: ending.last_signing_failure,
     matched_at: row.matched_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -276,6 +297,20 @@ export function toOrderOut(row: OrderSelectRow): OrderOutT {
           supplier_name: supplier?.name ?? null,
         }
       : null,
+  }
+}
+
+/**
+ * Who cancelled the orders and how their latest signings ended
+ * (paymentOrderEndings). Advisory: a failed read answers the orders without
+ * it, never no orders.
+ */
+async function orderEndingsOrNone(ctx: OperationContext, rows: readonly OrderSelectRow[]): Promise<Map<string, PaymentOrderEnding>> {
+  try {
+    return await paymentOrderEndings(ctx.supabase, ctx.companyId, rows)
+  } catch (err) {
+    ctx.log.warn('payment orders: history not read', { reason: (err as { message?: string })?.message })
+    return new Map()
   }
 }
 
@@ -311,6 +346,8 @@ const EXAMPLE_ORDER = {
   signed_at: null,
   executed_at: null,
   cancelled_at: null,
+  cancelled_by: null,
+  last_signing_failure: null,
   matched_at: null,
   created_at: '2026-10-10T09:00:00Z',
   updated_at: '2026-10-10T09:00:00Z',
@@ -353,6 +390,7 @@ export const paymentOrdersList = defineOperation({
       'An executed order stays open until its bank debit is matched to the invoice (matched_at); the invoice shows as unpaid until then.',
       'outcome_unknown true means the bank may hold the payment while its answer was lost: nobody should pay the invoice again; a person resolves it in Accounted.',
       'awaiting_signature with bank_confirming true is signed: the bank answers RCVD for a while after the BankID, and nothing waits for a person. submitted is unsigned, and the online bank does not show it.',
+      'provider_status CANC does not say who cancelled: a cancel made in Accounted ends there too. Read cancelled_by, and last_signing_failure for why a BankID ended unsigned.',
     ],
     example: {
       response: { data: { payment_orders: [EXAMPLE_ORDER], next_cursor: null }, meta: META },
@@ -417,9 +455,11 @@ export const paymentOrdersList = defineOperation({
     if (error) return { ok: false, code: 'INTERNAL_ERROR', error }
     const rows = (data ?? []) as unknown as Array<OrderSelectRow & { created_at: string; id: string }>
     const nextCursor = nextCursorFromPage(rows, input.limit)
+    const page = rows.slice(0, input.limit)
+    const endings = await orderEndingsOrNone(ctx, page)
     return {
       ok: true,
-      data: { payment_orders: rows.slice(0, input.limit).map(toOrderOut), next_cursor: nextCursor },
+      data: { payment_orders: page.map((row) => toOrderOut(row, endings.get(row.id))), next_cursor: nextCursor },
     }
   },
 })
@@ -434,10 +474,14 @@ export const paymentOrdersGet = defineOperation({
     summary: 'Read one bank payment order.',
     description:
       'Returns the order with its payee (as the order carries it, with its check), reference, status, the bank\'s own status and ' +
-      'error code, its timestamps and the supplier invoice it pays.',
+      'error code, its timestamps, who cancelled it (cancelled_by), how its latest BankID ended unsigned (last_signing_failure) ' +
+      'and the supplier invoice it pays.',
     useWhen: 'Checking where one payment stands.',
     doNotUseFor: 'Several orders at once (GET /payment-orders).',
-    pitfalls: ['An order of another company answers 404, like one that does not exist.'],
+    pitfalls: [
+      'An order of another company answers 404, like one that does not exist.',
+      'provider_status CANC does not say who cancelled: a cancel made in Accounted ends there too. Read cancelled_by.',
+    ],
     example: { response: { data: EXAMPLE_ORDER, meta: META } },
   },
   input: z.object({ payment_order_id: ORDER_ID }),
@@ -452,7 +496,7 @@ export const paymentOrdersGet = defineOperation({
     name: 'gnubok_get_payment_order',
     title: 'Get Payment Order',
     description:
-      'Read one bank payment by payment_order_id: payee as the order carries it (with its check), reference, status, the bank\'s own status and error code, timestamps and the supplier invoice it pays. Several at once: gnubok_list_payment_orders.',
+      'Read one bank payment by payment_order_id: payee (with its check), reference, status, the bank\'s own status and error code, timestamps, who cancelled it (cancelled_by), why its last BankID ended unsigned, and the invoice it pays. Several at once: gnubok_list_payment_orders.',
     keywords: ['bankbetalning', 'en betalning', 'betalstatus', 'betalningsuppdrag', 'var är betalningen'],
   },
   run: async (ctx, { payment_order_id }) => {
@@ -464,7 +508,9 @@ export const paymentOrdersGet = defineOperation({
       .maybeSingle()
     if (error) return { ok: false, code: 'INTERNAL_ERROR', error }
     if (!data) return { ok: false, code: 'PAYMENT_ORDER_NOT_FOUND' }
-    return { ok: true, data: toOrderOut(data as unknown as OrderSelectRow) }
+    const row = data as unknown as OrderSelectRow
+    const endings = await orderEndingsOrNone(ctx, [row])
+    return { ok: true, data: toOrderOut(row, endings.get(row.id)) }
   },
 })
 
@@ -1258,7 +1304,7 @@ export const paymentOrdersAttest = defineOperation({
       const rows = (data ?? []) as unknown as OrderSelectRow[]
       const refusal = agentApprovalRefusal(ids, rows)
       if (refusal) return refusal
-      const orders = rows.map(toOrderOut)
+      const orders = rows.map((row) => toOrderOut(row))
       const currencies = new Set(orders.map((o) => o.currency))
       const today = todayIsoStockholm()
       return {

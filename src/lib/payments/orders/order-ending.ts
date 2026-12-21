@@ -1,0 +1,201 @@
+/**
+ * Why a payment order stands where it does, read from its history
+ * (payment_order_events, append-only): who cancelled a cancelled order, and
+ * how its latest BankID signing ended when it ended without a signature.
+ *
+ * The order row alone does not say. A cancel made in Accounted after the bank
+ * held the payment leaves CANC as provider_status, the code the bank also
+ * gives a payment it closed itself, so a person or an agent reading the row
+ * takes their own cancel for the bank's. A BankID that ended unsigned sends
+ * the order back to approved with nothing on the row saying why.
+ *
+ * Advisory, like the approval note: the callers leave the answer out when the
+ * read fails, never the orders.
+ */
+
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { chunk } from '@/lib/utils'
+
+/**
+ * person: a user of the company cancelled it in Accounted, in the app or
+ * through their API key or agent. bank: the bank closed the payment and
+ * nobody here had asked it to. accounted: Accounted cancelled it because it
+ * was no longer needed (its invoice closed, a new payment replaced the draft,
+ * its salary run was recalled).
+ */
+export type PaymentOrderCancelledBy = 'person' | 'bank' | 'accounted'
+
+/** A BankID signing that ended without a signature: the bank's code for it, and when. */
+export interface PaymentOrderSigningFailure {
+  code: string
+  at: string
+}
+
+export interface PaymentOrderEnding {
+  /** On a cancelled order, who cancelled it; null on every other status, and when the history does not say. */
+  cancelled_by: PaymentOrderCancelledBy | null
+  /** The order's latest signing, when it ended without a signature and none has started since. */
+  last_signing_failure: PaymentOrderSigningFailure | null
+}
+
+export const NO_ENDING: PaymentOrderEnding = { cancelled_by: null, last_signing_failure: null }
+
+/**
+ * The statuses whose history is read. An order the bank accepted, paid,
+ * rejected or failed has its answer on the row (signed_at, provider_error_code).
+ */
+const READ_STATUSES: ReadonlySet<string> = new Set(['draft', 'approved', 'submitted', 'awaiting_signature', 'awaiting_second_signer', 'cancelled'])
+
+/** Ids per read: they travel in the query string, and 200 UUIDs reach an 8 KB proxy limit. */
+const IDS_PER_READ = 150
+
+/** The order events that put it in a signing: each names the signing (batch_id). */
+const JOINS_SIGNING: ReadonlySet<string> = new Set(['submitted', 'rebatched', 'recreated_after_expired_signing'])
+
+/**
+ * A cancel Accounted made by itself, by the reason its 'cancelled' event
+ * carries: release_payment_order when the invoice no longer needs paying
+ * (invoice_<status>, invoice_missing, invoice_credit_note,
+ * amount_exceeds_remaining), the salary run recall (salary_run_recalled), and
+ * a new draft replacing an old one (replaced_by_new_draft).
+ */
+function cancelledByAccounted(detail: Record<string, unknown>): boolean {
+  if (detail.replaced_by_new_draft === true) return true
+  const reason = detail.reason
+  return typeof reason === 'string' && (reason.startsWith('invoice_') || reason === 'amount_exceeds_remaining' || reason === 'salary_run_recalled')
+}
+
+/**
+ * The code of a signing-level 'error' event that ended a BankID without a
+ * signature, or null for any other error. The signing poll writes the bank's
+ * code (SCA_FAILED when it gave none) under stage signing, a second signatory's
+ * under second_signature, a start the bank refused under start; the status
+ * sync writes SIGNING_ABANDONED with the bank's code, when it gave one, beside it.
+ */
+export function signingFailureCode(detail: Record<string, unknown>): string | null {
+  const code = typeof detail.code === 'string' ? detail.code : null
+  if (!code) return null
+  if (code === 'SIGNING_ABANDONED') return typeof detail.provider_code === 'string' ? detail.provider_code : code
+  return detail.stage === 'signing' || detail.stage === 'second_signature' || detail.stage === 'start' ? code : null
+}
+
+interface OrderEventRow {
+  payment_order_id: string
+  batch_id: string | null
+  event_type: string
+  to_status: string | null
+  detail: Record<string, unknown> | null
+  occurred_at: string
+}
+
+interface SigningEventRow {
+  batch_id: string
+  event_type: string
+  detail: Record<string, unknown> | null
+  occurred_at: string
+}
+
+/** Who cancelled, from one order's events in the order they happened. */
+function cancelledBy(events: readonly OrderEventRow[]): PaymentOrderCancelledBy | null {
+  let lastCancel = -1
+  let lastJoin = -1
+  events.forEach((event, i) => {
+    if (event.to_status === 'cancelled') lastCancel = i
+    else if (JOINS_SIGNING.has(event.event_type)) lastJoin = i
+  })
+  if (lastCancel < 0) return null
+  const cancel = events[lastCancel]!
+  if (cancel.event_type === 'cancelled') return cancelledByAccounted(cancel.detail ?? {}) ? 'accounted' : 'person'
+  // The bank closed it (status_changed). Asked to by a cancel made here since
+  // the payment went to the bank: by a person, or by Accounted for an invoice
+  // that closed (cancelForClosedInvoice).
+  const asked = events.slice(lastJoin + 1, lastCancel).filter((event) => event.event_type === 'cancel_requested').pop()
+  if (!asked) return 'bank'
+  return asked.detail?.source === 'invoice_closed' ? 'accounted' : 'person'
+}
+
+/** The signing an order was last put in, and when. */
+function latestSigning(events: readonly OrderEventRow[]): { batchId: string; joinedAt: string } | null {
+  const join = events.filter((event) => event.batch_id && JOINS_SIGNING.has(event.event_type)).pop()
+  return join ? { batchId: join.batch_id!, joinedAt: join.occurred_at } : null
+}
+
+/** How a signing's latest BankID ended, when it ended without a signature and none started after it. */
+function failureOf(events: readonly SigningEventRow[]): PaymentOrderSigningFailure | null {
+  let failure: PaymentOrderSigningFailure | null = null
+  for (const event of events) {
+    if (event.event_type === 'signing_started') failure = null
+    else {
+      const code = signingFailureCode(event.detail ?? {})
+      if (code) failure = { code, at: event.occurred_at }
+    }
+  }
+  return failure
+}
+
+/**
+ * Who cancelled each cancelled order, and how each order's latest signing
+ * ended when it ended unsigned, for the orders given. Only orders with an
+ * answer are in the map. Throws when the history cannot be read.
+ */
+export async function paymentOrderEndings(
+  supabase: SupabaseClient,
+  companyId: string,
+  orders: ReadonlyArray<{ id: string; status: string }>,
+): Promise<Map<string, PaymentOrderEnding>> {
+  const endings = new Map<string, PaymentOrderEnding>()
+  const read = orders.filter((order) => READ_STATUSES.has(order.status))
+  if (read.length === 0) return endings
+  const status = new Map(read.map((order) => [order.id, order.status]))
+
+  const byOrder = new Map<string, OrderEventRow[]>()
+  for (const ids of chunk(read.map((order) => order.id), IDS_PER_READ)) {
+    const events = await fetchAllRows<OrderEventRow>(({ from, to }) =>
+      supabase
+        .from('payment_order_events')
+        .select('payment_order_id, batch_id, event_type, to_status, detail, occurred_at')
+        .eq('company_id', companyId)
+        .in('payment_order_id', ids)
+        .or('event_type.in.(submitted,rebatched,recreated_after_expired_signing,cancel_requested,cancelled),to_status.eq.cancelled')
+        .order('occurred_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
+    for (const event of events) byOrder.set(event.payment_order_id, [...(byOrder.get(event.payment_order_id) ?? []), event])
+  }
+
+  const signingOf = new Map<string, { batchId: string; joinedAt: string }>()
+  for (const [orderId, events] of byOrder) {
+    const signing = latestSigning(events)
+    if (signing) signingOf.set(orderId, signing)
+    const by = status.get(orderId) === 'cancelled' ? cancelledBy(events) : null
+    if (by) endings.set(orderId, { ...NO_ENDING, cancelled_by: by })
+  }
+
+  const bySigning = new Map<string, SigningEventRow[]>()
+  const batchIds = [...new Set([...signingOf.values()].map((signing) => signing.batchId))]
+  for (const ids of chunk(batchIds, IDS_PER_READ)) {
+    const events = await fetchAllRows<SigningEventRow>(({ from, to }) =>
+      supabase
+        .from('payment_order_events')
+        .select('batch_id, event_type, detail, occurred_at')
+        .eq('company_id', companyId)
+        .in('batch_id', ids)
+        .is('payment_order_id', null)
+        .in('event_type', ['signing_started', 'error'])
+        .order('occurred_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
+    for (const event of events) bySigning.set(event.batch_id, [...(bySigning.get(event.batch_id) ?? []), event])
+  }
+
+  for (const [orderId, signing] of signingOf) {
+    // Only what happened to the signing after the order was put in it.
+    const joined = Date.parse(signing.joinedAt)
+    const failure = failureOf((bySigning.get(signing.batchId) ?? []).filter((event) => Date.parse(event.occurred_at) >= joined))
+    if (failure) endings.set(orderId, { ...(endings.get(orderId) ?? NO_ENDING), last_signing_failure: failure })
+  }
+  return endings
+}

@@ -13,6 +13,7 @@ import type { PaymentOrderStatus } from '@/lib/payments/orders/status'
 import type { VerificationState } from '@/lib/payments/orders/verification-state'
 import { paymentsReadiness, type PaymentAccountContext, type PaymentsReadiness } from '@/lib/payments/orders/readiness'
 import type { DocumentChecks, InvoiceDocumentFacts, InvoiceDocumentSource } from '@/lib/payments/orders/invoice-document'
+import type { PaymentOrderCancelledBy, PaymentOrderSigningFailure } from '@/lib/payments/orders/order-ending'
 // A warning on a payment in to the skattekonto: the shape the route answers with, one definition.
 import type { SkattekontoPaymentWarning } from '@/lib/payments/orders/prepare-skattekonto'
 import type { PaymentPacksView, ScheduledPacks } from '@/lib/stripe/payment-packs'
@@ -172,6 +173,10 @@ export interface PaymentOrder {
   possible_duplicates?: SkattekontoPaymentWarning[]
   /** Approved through the API on behalf of a person in the caller's own system: who, as the call named them (lib/payments/orders/approval-note). Absent otherwise. */
   approval_note?: string
+  /** On a cancelled order, who cancelled it (lib/payments/orders/order-ending). Absent when the history does not say. */
+  cancelled_by?: PaymentOrderCancelledBy
+  /** The order's latest BankID signing, when it ended without a signature and none has started since (lib/payments/orders/order-ending). Absent otherwise. */
+  last_signing_failure?: PaymentOrderSigningFailure
   /** The invoice paid, with what its document states (lib/payments/orders/invoice-document). */
   supplier_invoice: (InvoiceDocumentSource & {
     id: string
@@ -285,6 +290,16 @@ export interface SupplierInvoicePaymentRow {
   currency: string
   transaction_id: string | null
   journal_entry_id: string | null
+}
+
+/**
+ * Why a BankID ended without a signature, in a few words for a list row: the
+ * bank's code (lib/payments/orders/order-ending), named when we know it, else
+ * given as the code.
+ */
+export function signingFailureText(t: { has: (key: string) => boolean; (key: string, values?: Record<string, string>): string }, code: string): string {
+  const key = `signing_failure_${code}`
+  return t.has(key) ? t(key) : t('signing_failure_code', { code })
 }
 
 /**

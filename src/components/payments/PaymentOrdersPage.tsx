@@ -48,6 +48,7 @@ import {
 } from './payment-order-status'
 import {
   providerCodeText,
+  signingFailureText,
   cancelPaymentOrder,
   fetchCompanyVerification,
   fetchPaymentsAvailability,
@@ -625,6 +626,17 @@ export function PaymentOrdersPage() {
                           )}
                           {shownRefusalCode(order) && (
                             <span className="ml-2 text-xs text-muted-foreground">{providerCodeText(tStatus, shownRefusalCode(order)) ?? shownRefusalCode(order)}</span>
+                          )}
+                          {order.status === 'cancelled' && order.cancelled_by && (
+                            <span className="ml-2 text-xs text-muted-foreground">{tStatus(`cancelled_by_${order.cancelled_by}`)}</span>
+                          )}
+                          {order.last_signing_failure && (
+                            <span className="ml-2 text-xs text-muted-foreground">
+                              {tStatus('last_signing_failed', {
+                                date: formatDate(order.last_signing_failure.at),
+                                reason: signingFailureText(tStatus, order.last_signing_failure.code),
+                              })}
+                            </span>
                           )}
                           {silentSince && (
                             <span className="ml-2 text-xs text-muted-foreground">{tStatus('bank_silent_since', { date: formatDate(silentSince) })}</span>
