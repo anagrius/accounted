@@ -152,7 +152,13 @@ export const OrderOut = z.object({
     ),
   last_signing_failure: z
     .object({
-      code: z.string().describe('The bank\'s code, verbatim. SCA_FAILED: the bank gave no reason. SIGNING_ABANDONED: nobody finished the BankID.'),
+      code: z
+        .string()
+        .describe(
+          'The bank\'s code, verbatim, or Accounted\'s own when Accounted ended the signing. SCA_FAILED: the bank gave no reason. ' +
+            'SIGNING_ABANDONED (Accounted): nobody finished the BankID. ORDER_MOVED_DURING_SIGNING_START (Accounted): a payment in the ' +
+            'signing changed while BankID started, so the BankID was never shown.',
+        ),
       at: z.string(),
     })
     .nullable()

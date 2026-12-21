@@ -27,7 +27,11 @@ import { chunk } from '@/lib/utils'
  */
 export type PaymentOrderCancelledBy = 'person' | 'bank' | 'accounted'
 
-/** A BankID signing that ended without a signature: the bank's code for it, and when. */
+/**
+ * A BankID signing that ended without a signature: the bank's code for it, or
+ * Accounted's own when Accounted ended it (SIGNING_ABANDONED,
+ * ORDER_MOVED_DURING_SIGNING_START), and when.
+ */
 export interface PaymentOrderSigningFailure {
   code: string
   at: string
@@ -71,8 +75,10 @@ function cancelledByAccounted(detail: Record<string, unknown>): boolean {
  * The code of a signing-level 'error' event that ended a BankID without a
  * signature, or null for any other error. The signing poll writes the bank's
  * code (SCA_FAILED when it gave none) under stage signing, a second signatory's
- * under second_signature, a start the bank refused under start; the status
- * sync writes SIGNING_ABANDONED with the bank's code, when it gave one, beside it.
+ * under second_signature, a start the bank refused under start, and under start
+ * too Accounted's own ORDER_MOVED_DURING_SIGNING_START, a signing it ended
+ * because a payment in it moved while BankID started; the status sync writes
+ * SIGNING_ABANDONED with the bank's code, when it gave one, beside it.
  */
 export function signingFailureCode(detail: Record<string, unknown>): string | null {
   const code = typeof detail.code === 'string' ? detail.code : null

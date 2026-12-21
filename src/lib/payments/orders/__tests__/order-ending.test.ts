@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
+import sv from '@/messages/sv.json'
+import en from '@/messages/en.json'
 import { paymentOrderEndings, signingFailureCode } from '../order-ending'
 
 const { supabase, enqueue, reset, findCalls } = createQueuedMockSupabase()
@@ -226,6 +228,8 @@ describe('signingFailureCode', () => {
     [{ code: 'SCA_FAILED', stage: 'signing' }, 'SCA_FAILED'],
     [{ code: 'SIGNING_SESSION_PSU_CANCELLED', stage: 'second_signature' }, 'SIGNING_SESSION_PSU_CANCELLED'],
     [{ code: 'SCA_REDIRECT_UNSUPPORTED', stage: 'start' }, 'SCA_REDIRECT_UNSUPPORTED'],
+    // Accounted's own: it ended the signing because a payment in it moved while BankID started.
+    [{ code: 'ORDER_MOVED_DURING_SIGNING_START', stage: 'start' }, 'ORDER_MOVED_DURING_SIGNING_START'],
     // The status sync: the bank's own code when it gave one.
     [{ code: 'SIGNING_ABANDONED', provider_code: 'SIGNING_SESSION_EXPIRED' }, 'SIGNING_SESSION_EXPIRED'],
     [{ code: 'SIGNING_ABANDONED', provider_code: null }, 'SIGNING_ABANDONED'],
@@ -235,5 +239,14 @@ describe('signingFailureCode', () => {
     [{ code: 'BANK_CANCEL_NOT_CONFIRMED', answer: 'no_answer' }, null],
   ] as const)('%o reads as %s', (detail, expected) => {
     expect(signingFailureCode(detail)).toBe(expected)
+  })
+})
+
+describe('codes Accounted writes itself', () => {
+  // Without its own text, a code of Accounted's reads on Betalningar as "the bank's code".
+  it.each(['SIGNING_ABANDONED', 'ORDER_MOVED_DURING_SIGNING_START'])('%s has its own line in sv and en', (code) => {
+    for (const messages of [sv, en]) {
+      expect((messages.bank_payments as Record<string, string>)[`signing_failure_${code}`]).toBeTruthy()
+    }
   })
 })

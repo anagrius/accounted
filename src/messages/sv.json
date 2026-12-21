@@ -22233,6 +22233,7 @@
     "signing_failure_AUTHENTICATION_SESSION_PSU_CANCELLED": "avbröts i BankID",
     "signing_failure_SIGNING_UNSUCCESSFUL": "signeringen misslyckades",
     "signing_failure_SIGNING_ABANDONED": "ingen slutförde BankID",
+    "signing_failure_ORDER_MOVED_DURING_SIGNING_START": "en betalning i signeringen ändrades medan BankID startade",
     "signing_failure_code": "bankens kod {code}",
     "new_payee_row": "{supplier}: första betalningen till {payee}",
     "registered_name_bankgiro": "Bankgirot är registrerat på {name}",
