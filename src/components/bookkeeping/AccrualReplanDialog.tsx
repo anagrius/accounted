@@ -16,6 +16,7 @@ import { useToast } from '@/components/ui/use-toast'
 import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { isAccruedBalanceAccount } from '@/lib/bookkeeping/accruals/account-suggestions'
+import { accrualRemaining } from '@/lib/bookkeeping/accruals/remaining'
 import type {
   AccrualReplanMonth,
   AccrualReplanResult,
@@ -25,8 +26,16 @@ import type {
 
 export type ReplannableSchedule = Pick<
   AccrualSchedule,
-  'id' | 'status' | 'direction' | 'balance_account' | 'description' | 'period_start' | 'period_end' | 'release_day'
-> & { installments: Pick<AccrualScheduleInstallment, 'status'>[] }
+  | 'id'
+  | 'status'
+  | 'direction'
+  | 'balance_account'
+  | 'description'
+  | 'period_start'
+  | 'period_end'
+  | 'release_day'
+  | 'total_amount'
+> & { installments: Pick<AccrualScheduleInstallment, 'status' | 'amount'>[] }
 
 /**
  * True when "Ändra periodisering" can act on the schedule: active, a
@@ -182,6 +191,12 @@ export function AccrualReplanDialog({ schedule, onOpenChange, onReplanned }: Acc
       <span className="text-muted-foreground">-</span>
     )
 
+  // What is left is known before any change: the schedule's own months
+  // until the server's dry run answers.
+  const remaining = formatCurrency(
+    preview?.remaining_amount ?? (schedule ? accrualRemaining(schedule.total_amount, schedule.installments) : 0),
+  )
+
   return (
     <ConfirmDialog
       open={schedule !== null}
@@ -189,10 +204,8 @@ export function AccrualReplanDialog({ schedule, onOpenChange, onReplanned }: Acc
       title={t('replan_title')}
       description={
         schedule?.description
-          ? `${schedule.description}. ${t('replan_description', {
-              remaining: formatCurrency(preview?.remaining_amount ?? 0),
-            })}`
-          : t('replan_description', { remaining: formatCurrency(preview?.remaining_amount ?? 0) })
+          ? `${schedule.description}. ${t('replan_description', { remaining })}`
+          : t('replan_description', { remaining })
       }
       confirmLabel={t('replan_confirm')}
       confirmDisabled={!preview || loading}
