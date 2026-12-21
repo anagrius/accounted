@@ -22224,7 +22224,7 @@
     "bank_silent_since": "Inget svar från banken sedan {date}",
     "cancelled_by_person": "Avbröts i Accounted",
     "cancelled_by_bank": "Avbröts av banken",
-    "cancelled_by_accounted": "Avbröts av Accounted: behövdes inte längre",
+    "cancelled_by_accounted": "Avbröts av Accounted",
     "last_signing_failed": "Ej signerad {date}: {reason}",
     "signing_failure_SCA_FAILED": "banken angav ingen orsak",
     "signing_failure_SIGNING_SESSION_EXPIRED": "tiden för BankID gick ut",

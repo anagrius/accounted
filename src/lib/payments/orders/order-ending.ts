@@ -20,9 +20,10 @@ import { chunk } from '@/lib/utils'
 /**
  * person: a user of the company cancelled it in Accounted, in the app or
  * through their API key or agent. bank: the bank closed the payment and
- * nobody here had asked it to. accounted: Accounted cancelled it because it
- * was no longer needed (its invoice closed, a new payment replaced the draft,
- * its salary run was recalled).
+ * nobody here had asked it to. accounted: Accounted cancelled it by itself,
+ * because it was no longer needed (its invoice closed, a new payment replaced
+ * the draft, its salary run was recalled) or because it stopped the signing
+ * the payment was in and asked the bank to cancel it.
  */
 export type PaymentOrderCancelledBy = 'person' | 'bank' | 'accounted'
 
@@ -96,8 +97,28 @@ interface SigningEventRow {
   occurred_at: string
 }
 
-/** Who cancelled, from one order's events in the order they happened. */
-function cancelledBy(events: readonly OrderEventRow[]): PaymentOrderCancelledBy | null {
+/**
+ * Who asked the bank to cancel the order's payment, by an event that records
+ * the asking, or null for any other event. A person's cancel and Accounted's
+ * for a closed invoice (cancelForClosedInvoice) write cancel_requested. A
+ * signing Accounted stopped (cancelAndRelease: a failed BankID, a signing that
+ * cannot go on) writes, when the bank does not confirm the cancel at once, an
+ * error BANK_CANCEL_NOT_CONFIRMED naming the stop's reason; the one a
+ * person's cancel writes names none, its cancel_requested comes first.
+ */
+function cancelAskedBy(event: OrderEventRow): PaymentOrderCancelledBy | null {
+  if (event.event_type === 'cancel_requested') return event.detail?.source === 'invoice_closed' ? 'accounted' : 'person'
+  const detail = event.detail ?? {}
+  if (event.event_type === 'error' && detail.code === 'BANK_CANCEL_NOT_CONFIRMED' && typeof detail.reason === 'string') return 'accounted'
+  return null
+}
+
+/**
+ * Who cancelled, from one order's events in the order they happened, and when
+ * the order left its signing by it: the asking, when a cancel was asked of the
+ * bank, else the cancel itself.
+ */
+function cancelOf(events: readonly OrderEventRow[]): { by: PaymentOrderCancelledBy; at: string } | null {
   let lastCancel = -1
   let lastJoin = -1
   events.forEach((event, i) => {
@@ -106,13 +127,19 @@ function cancelledBy(events: readonly OrderEventRow[]): PaymentOrderCancelledBy 
   })
   if (lastCancel < 0) return null
   const cancel = events[lastCancel]!
-  if (cancel.event_type === 'cancelled') return cancelledByAccounted(cancel.detail ?? {}) ? 'accounted' : 'person'
-  // The bank closed it (status_changed). Asked to by a cancel made here since
-  // the payment went to the bank: by a person, or by Accounted for an invoice
-  // that closed (cancelForClosedInvoice).
-  const asked = events.slice(lastJoin + 1, lastCancel).filter((event) => event.event_type === 'cancel_requested').pop()
-  if (!asked) return 'bank'
-  return asked.detail?.source === 'invoice_closed' ? 'accounted' : 'person'
+  if (cancel.event_type === 'cancelled') return { by: cancelledByAccounted(cancel.detail ?? {}) ? 'accounted' : 'person', at: cancel.occurred_at }
+  // The bank closed it (status_changed): on a cancel asked here since the
+  // payment went to the bank, else by itself. A person's asking wins over
+  // Accounted's after it, from their first: a BankID left pending after their
+  // cancel ends unsigned, and Accounted then asks the bank again.
+  let person: { by: PaymentOrderCancelledBy; at: string } | null = null
+  let asked: { by: PaymentOrderCancelledBy; at: string } | null = null
+  for (const event of events.slice(lastJoin + 1, lastCancel)) {
+    const by = cancelAskedBy(event)
+    if (by === 'person') person ??= { by, at: event.occurred_at }
+    else if (by) asked = { by, at: event.occurred_at }
+  }
+  return person ?? asked ?? { by: 'bank', at: cancel.occurred_at }
 }
 
 /** The signing an order was last put in, and when. */
@@ -157,7 +184,7 @@ export async function paymentOrderEndings(
         .select('payment_order_id, batch_id, event_type, to_status, detail, occurred_at')
         .eq('company_id', companyId)
         .in('payment_order_id', ids)
-        .or('event_type.in.(submitted,rebatched,recreated_after_expired_signing,cancel_requested,cancelled),to_status.eq.cancelled')
+        .or('event_type.in.(submitted,rebatched,recreated_after_expired_signing,cancel_requested,cancelled,error),to_status.eq.cancelled')
         .order('occurred_at', { ascending: true })
         .order('id', { ascending: true })
         .range(from, to),
@@ -165,12 +192,12 @@ export async function paymentOrderEndings(
     for (const event of events) byOrder.set(event.payment_order_id, [...(byOrder.get(event.payment_order_id) ?? []), event])
   }
 
-  const signingOf = new Map<string, { batchId: string; joinedAt: string }>()
+  const signingOf = new Map<string, { batchId: string; joinedAt: string; leftAt: string | null }>()
   for (const [orderId, events] of byOrder) {
+    const cancel = status.get(orderId) === 'cancelled' ? cancelOf(events) : null
     const signing = latestSigning(events)
-    if (signing) signingOf.set(orderId, signing)
-    const by = status.get(orderId) === 'cancelled' ? cancelledBy(events) : null
-    if (by) endings.set(orderId, { ...NO_ENDING, cancelled_by: by })
+    if (signing) signingOf.set(orderId, { ...signing, leftAt: cancel?.at ?? null })
+    if (cancel) endings.set(orderId, { ...NO_ENDING, cancelled_by: cancel.by })
   }
 
   const bySigning = new Map<string, SigningEventRow[]>()
@@ -192,9 +219,16 @@ export async function paymentOrderEndings(
   }
 
   for (const [orderId, signing] of signingOf) {
-    // Only what happened to the signing after the order was put in it.
+    // Only what happened to the signing while the order was in it: a BankID
+    // that ended after the order was cancelled out of it is not the order's.
     const joined = Date.parse(signing.joinedAt)
-    const failure = failureOf((bySigning.get(signing.batchId) ?? []).filter((event) => Date.parse(event.occurred_at) >= joined))
+    const left = signing.leftAt ? Date.parse(signing.leftAt) : Number.POSITIVE_INFINITY
+    const failure = failureOf(
+      (bySigning.get(signing.batchId) ?? []).filter((event) => {
+        const at = Date.parse(event.occurred_at)
+        return at >= joined && at <= left
+      }),
+    )
     if (failure) endings.set(orderId, { ...(endings.get(orderId) ?? NO_ENDING), last_signing_failure: failure })
   }
   return endings

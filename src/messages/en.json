@@ -22224,7 +22224,7 @@
     "bank_silent_since": "No answer from the bank since {date}",
     "cancelled_by_person": "Cancelled in Accounted",
     "cancelled_by_bank": "Cancelled by the bank",
-    "cancelled_by_accounted": "Cancelled by Accounted: no longer needed",
+    "cancelled_by_accounted": "Cancelled by Accounted",
     "last_signing_failed": "Not signed {date}: {reason}",
     "signing_failure_SCA_FAILED": "the bank gave no reason",
     "signing_failure_SIGNING_SESSION_EXPIRED": "the BankID timed out",

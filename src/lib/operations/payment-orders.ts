@@ -147,8 +147,8 @@ export const OrderOut = z.object({
     .nullable()
     .describe(
       'On a cancelled order, who cancelled it. person: a user of the company, in Accounted or through an API key or agent; ' +
-        'provider_status CANC then only confirms the cancel. bank: the bank closed it unasked. accounted: no longer needed ' +
-        '(invoice closed, draft replaced, salary run recalled). null on other statuses, or when the history does not say.',
+        'provider_status CANC then only confirms the cancel. bank: the bank closed it unasked. accounted: Accounted by itself ' +
+        '(invoice closed, draft replaced, salary run recalled, or a signing it stopped). null on other statuses, or when the history does not say.',
     ),
   last_signing_failure: z
     .object({

@@ -68,6 +68,70 @@ describe('paymentOrderEndings', () => {
     expect(endings.has('o1')).toBe(false)
   })
 
+  it('does not give a cancelled order the failure of a BankID that ended after it was cancelled out of the signing', async () => {
+    // A basket of two: this order cancelled here while the BankID waited, which then ended unsigned for the other.
+    enqueue({
+      data: orderEvents('o1', [
+        { event_type: 'submitted', to_status: 'submitted', batch_id: 'b1', occurred_at: t('14:00') },
+        { event_type: 'cancel_requested', occurred_at: t('14:02') },
+        { event_type: 'cancelled', to_status: 'cancelled', occurred_at: t('14:02') },
+      ]),
+    })
+    enqueue({
+      data: signingEvents([
+        { batch_id: 'b1', event_type: 'signing_started', occurred_at: t('14:01') },
+        { batch_id: 'b1', event_type: 'error', detail: { code: 'SCA_FAILED', stage: 'signing' }, occurred_at: t('14:05') },
+      ]),
+    })
+
+    const endings = await paymentOrderEndings(supabase as never, 'company-1', [{ id: 'o1', status: 'cancelled' }])
+
+    expect(endings.get('o1')).toEqual({ cancelled_by: 'person', last_signing_failure: null })
+  })
+
+  it('names the person whose cancel the bank did not confirm, though Accounted asked again when their BankID then ended', async () => {
+    enqueue({
+      data: orderEvents('o1', [
+        { event_type: 'submitted', to_status: 'submitted', batch_id: 'b1', occurred_at: t('14:00') },
+        { event_type: 'cancel_requested', occurred_at: t('14:02') },
+        { event_type: 'error', detail: { code: 'BANK_CANCEL_NOT_CONFIRMED', answer: 'not_cancelled' }, occurred_at: t('14:02') },
+        { event_type: 'error', detail: { code: 'BANK_CANCEL_NOT_CONFIRMED', answer: 'not_cancelled', reason: 'SCA_FAILED' }, occurred_at: t('14:06') },
+        { event_type: 'status_changed', to_status: 'cancelled', occurred_at: t('14:20') },
+      ]),
+    })
+    enqueue({
+      data: signingEvents([
+        { batch_id: 'b1', event_type: 'signing_started', occurred_at: t('14:01') },
+        { batch_id: 'b1', event_type: 'error', detail: { code: 'SCA_FAILED', stage: 'signing' }, occurred_at: t('14:05') },
+      ]),
+    })
+
+    const endings = await paymentOrderEndings(supabase as never, 'company-1', [{ id: 'o1', status: 'cancelled' }])
+
+    // The BankID ended after the person's cancel: it is not why the order ended.
+    expect(endings.get('o1')).toEqual({ cancelled_by: 'person', last_signing_failure: null })
+  })
+
+  it('keeps the failed BankID that made Accounted stop the signing, beside its cancel', async () => {
+    enqueue({
+      data: orderEvents('o1', [
+        { event_type: 'submitted', to_status: 'submitted', batch_id: 'b1', occurred_at: t('14:00') },
+        { event_type: 'error', detail: { code: 'BANK_CANCEL_NOT_CONFIRMED', answer: 'not_cancelled', reason: 'SCA_FAILED' }, occurred_at: t('14:06') },
+        { event_type: 'status_changed', to_status: 'cancelled', occurred_at: t('14:20') },
+      ]),
+    })
+    enqueue({
+      data: signingEvents([
+        { batch_id: 'b1', event_type: 'signing_started', occurred_at: t('14:01') },
+        { batch_id: 'b1', event_type: 'error', detail: { code: 'SCA_FAILED', stage: 'signing' }, occurred_at: t('14:05') },
+      ]),
+    })
+
+    const endings = await paymentOrderEndings(supabase as never, 'company-1', [{ id: 'o1', status: 'cancelled' }])
+
+    expect(endings.get('o1')).toEqual({ cancelled_by: 'accounted', last_signing_failure: { code: 'SCA_FAILED', at: t('14:05') } })
+  })
+
   it('counts only what happened to the signing after the order was put in it', async () => {
     enqueue({ data: orderEvents('o1', [{ event_type: 'rebatched', batch_id: 'b1', occurred_at: t('14:00') }]) })
     enqueue({ data: signingEvents([{ batch_id: 'b1', event_type: 'error', detail: { code: 'SCA_FAILED', stage: 'signing' }, occurred_at: t('13:50') }]) })
@@ -81,6 +145,23 @@ describe('paymentOrderEndings', () => {
     ['nobody here asked: the bank', [], 'bank'],
     ['a person asked for the cancel first', [{ event_type: 'cancel_requested', occurred_at: t('10:05') }], 'person'],
     ['Accounted asked, the invoice having closed', [{ event_type: 'cancel_requested', detail: { source: 'invoice_closed' }, occurred_at: t('10:05') }], 'accounted'],
+    // A signing Accounted stopped (its BankID ended unsigned) asked the bank to cancel, unconfirmed at first.
+    [
+      'Accounted asked, stopping the signing',
+      [{ event_type: 'error', detail: { code: 'BANK_CANCEL_NOT_CONFIRMED', answer: 'not_cancelled', reason: 'SCA_FAILED' }, occurred_at: t('10:05') }],
+      'accounted',
+    ],
+    // The unconfirmed cancel of a person's own request names no reason: their cancel_requested decides.
+    [
+      'a person asked, the bank not confirming at once',
+      [
+        { event_type: 'cancel_requested', occurred_at: t('10:04') },
+        { event_type: 'error', detail: { code: 'BANK_CANCEL_NOT_CONFIRMED', answer: 'not_cancelled' }, occurred_at: t('10:05') },
+      ],
+      'person',
+    ],
+    // Some other error on the order asks nothing of the bank.
+    ['an error that asked no cancel', [{ event_type: 'error', detail: { code: 'PAYMENT_CREATE_FAILED' }, occurred_at: t('10:05') }], 'bank'],
   ] as const)('a payment the bank closed: %s', async (_name, asked, expected) => {
     enqueue({
       data: orderEvents('o1', [
