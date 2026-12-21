@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { accrualRemaining } from '../remaining'
+import { computeInstallmentAmounts } from '../compute'
 
 describe('accrualRemaining', () => {
   it('is the total minus the posted months, whatever is pending', () => {
@@ -24,6 +25,14 @@ describe('accrualRemaining', () => {
 
   it('leaves cancelled months out, like pending ones', () => {
     expect(accrualRemaining(300, [{ status: 'posted', amount: 100 }, { status: 'cancelled', amount: 200 }])).toBe(200)
+  })
+
+  it('is exact to the öre on a total near the column ceiling', () => {
+    // 36 months of 9 000 000 000 000,32 kr with 35 posted: a float sum of
+    // the posted months is an öre off, and the re-plan would not balance.
+    const amounts = computeInstallmentAmounts(9000000000000.32, 36)
+    const installments = amounts.map((amount, i) => ({ status: i < 35 ? 'posted' : 'pending', amount }))
+    expect(accrualRemaining(9000000000000.32, installments)).toBe(250000000000)
   })
 
   it('reads amounts that arrive as text', () => {
