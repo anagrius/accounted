@@ -465,10 +465,11 @@ const WorkspaceSkeleton = InvoiceInboxSkeleton
  */
 const STACKED_QUERY = '(width < 80rem)'
 
-function scrollIntoViewWhenStacked(element: HTMLElement | null | undefined, block: ScrollLogicalPosition) {
-  if (!element || !window.matchMedia(STACKED_QUERY).matches) return
+/** Focus goes along: left behind, the next Tab would scroll straight back. */
+function goTo(element: HTMLElement, block: ScrollLogicalPosition) {
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  requestAnimationFrame(() => element.scrollIntoView({ block, behavior: reduceMotion ? 'auto' : 'smooth' }))
+  element.scrollIntoView({ block, behavior: reduceMotion ? 'auto' : 'smooth' })
+  element.focus({ preventScroll: true })
 }
 
 export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
@@ -767,6 +768,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   // InboxItem to cover a bank row would put a null document, a null extraction
   // and a null status through every consumer of that type.
   const [purchases, setPurchases] = useState<PurchaseWithoutUnderlag[]>([])
+  const [purchasesLoadFailed, setPurchasesLoadFailed] = useState(false)
   const [selectedPurchaseId, setSelectedPurchaseId] = useState<string | null>(null)
 
   // Where underlag come from. Three routes in, and the page should say so:
@@ -836,11 +838,13 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   const fetchPurchases = useCallback(async () => {
     try {
       const res = await fetch('/api/extensions/ext/invoice-inbox/purchases')
-      if (!res.ok) return
-      const json = (await res.json()) as { data: { purchases: PurchaseWithoutUnderlag[] } }
-      setPurchases(json.data.purchases ?? [])
+      const json = res.ok ? ((await res.json()) as { data: { purchases: PurchaseWithoutUnderlag[] } }) : null
+      setPurchasesLoadFailed(!json)
+      if (json) setPurchases(json.data.purchases ?? [])
     } catch {
-      // A missing count is better than an error beside the user's documents.
+      // A missing count is better than an error beside the user's documents:
+      // only the list of the purchases says that they could not be read.
+      setPurchasesLoadFailed(true)
     }
   }, [])
 
@@ -925,6 +929,15 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
         })
       : tArkiv('underlag_routed_line_mixed', { count: routedToArkiv.length })
 
+  // Purchases without underlag are listed whether or not any document has
+  // arrived: the Saknas step counts them either way. When they could not be
+  // read their list says so, instead of a claim about the inbox.
+  const purchasesUnknown = purchasesLoadFailed && purchases.length === 0
+  const listsPurchases = (filter === 'missing' || filter === 'portal') && (purchases.length > 0 || purchasesUnknown)
+  // Also a document outside the list: opened from the mail log, or the last
+  // one, which left it.
+  const hasOpenDetail = selected !== null || selectedPurchase !== null
+
   const pipeActive: InboxPipeStage | null =
     filter === 'missing' || filter === 'portal'
       ? 'missing'
@@ -939,9 +952,9 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
               : null
   const selectPipeStage = (stage: InboxPipeStage) => {
     if (stage === 'missing') {
-      // One list: the portal purchases lead, the rest follow.
+      // One list: the portal purchases lead, the rest follow. The open
+      // document stays open beside it, so its row stays the selected one.
       setFilter('missing')
-      setSelectedId(null)
       return
     }
     setFilter(stage === 'incoming' ? 'all' : stage === 'parsed' ? 'todo' : stage === 'matched' ? 'linked' : 'booked')
@@ -1034,7 +1047,8 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
     }
   }, [])
 
-  const handleSelect = useCallback(async (id: string) => {
+  /** Resolves to whether the document was read and is the open one. */
+  const handleSelect = useCallback(async (id: string): Promise<boolean> => {
     const request = ++detailRequestRef.current
     setSelectedId(id)
     setSelectedPurchaseId(null)
@@ -1071,7 +1085,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
       // A newer selection owns the pane now: dropping this response keeps a
       // slower earlier fetch (same item or another) from overwriting the
       // newest request's detail snapshot.
-      if (detailRequestRef.current !== request) return
+      if (detailRequestRef.current !== request) return false
       setSelected(item)
       if (!listRow) {
         await loadDocument(item.document_id)
@@ -1080,27 +1094,31 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
         // seeded from (e.g. processing finished between paint and click).
         void loadDocument(item.document_id)
       }
+      return true
     } catch (err) {
-      if (detailRequestRef.current !== request) return
+      if (detailRequestRef.current !== request) return false
       toast({
         title: 'Kunde inte ladda dokumentet',
         description: failureText(err),
         variant: 'destructive',
       })
+      return false
     }
   }, [items, toast, loadDocument])
 
   // The detail pane renders from its own fetched snapshot (`selected`), so
   // the realtime refetch updates the list row but would leave a selected
   // staged upload stuck on the in-flight skeleton after the processing ->
-  // received flip. Re-read the detail when the list shows the flip landed.
+  // received flip. Re-read the detail when the list shows the flip landed,
+  // but not over a purchase opened meanwhile: once that one is closed.
   useEffect(() => {
+    if (selectedPurchaseId) return
     if (!selected || selected.isPlaceholder || selected.status !== 'processing') return
     const listRow = items.find((it) => it.id === selected.id)
     if (listRow && listRow.status !== 'processing') {
       void handleSelect(selected.id)
     }
-  }, [items, selected, handleSelect])
+  }, [items, selected, selectedPurchaseId, handleSelect])
 
   // ── Upload ─────────────────────────────────────────────────
 
@@ -1263,7 +1281,8 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
         title: 'Underlag kopplat',
         description: rest.length ? `${file.name}. ${rest.length} till lades i inkorgen.` : file.name,
       })
-      setSelectedPurchaseId(null)
+      // Another one may have been opened while this file was on its way.
+      setSelectedPurchaseId((open) => (open === transactionId ? null : open))
       await Promise.all([fetchItems(), fetchPurchases()])
     } catch (err) {
       // The document is safely filed either way; only the link failed, and
@@ -1350,8 +1369,9 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   }, [fetchItems])
   const undoRemoval = useUndoRemoval(onRemovalUndone)
 
-  const handleDelete = useCallback(async (id: string) => {
-    if (!confirm('Ta bort dokumentet ur inkorgen?')) return
+  /** Resolves to whether the document was removed. */
+  const handleDelete = useCallback(async (id: string): Promise<boolean> => {
+    if (!confirm('Ta bort dokumentet ur inkorgen?')) return false
     const removed = items.find((it) => it.id === id)
     const canUndo = !!removed && removalCanBePutBack(removed)
     setIsDeleting(true)
@@ -1366,12 +1386,14 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
         setSelected(null)
       }
       await fetchItems()
+      return true
     } catch (err) {
       toast({
         title: 'Kunde inte ta bort',
         description: failureText(err),
         variant: 'destructive',
       })
+      return false
     } finally {
       setIsDeleting(false)
     }
@@ -1500,19 +1522,46 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
     }
   }, [toast, inboxAddress, addressLoadFailed, confirmRotate, t])
 
-  // The list column and the preview pane, for the stacked layout below xl:
-  // a tapped row scrolls its preview into view, and "Till listan" scrolls
-  // back to the selected row and gives it focus.
+  // The stacked layout below xl: a tapped row brings its preview into view,
+  // and "Till listan" leads back to that row. A booked document has left the
+  // list by then, so the row beside the open one is remembered while it is
+  // listed: it takes its place.
   const listRef = useRef<HTMLElement>(null)
-  const previewRef = useRef<HTMLElement>(null)
+  const previewTopRef = useRef<HTMLDivElement>(null)
+  const neighbourRef = useRef<{ of: string; id: string | undefined } | null>(null)
+  useEffect(() => {
+    const purchasesShown = filter === 'missing' || filter === 'portal'
+    const rows: ReadonlyArray<{ id: string }> = purchasesShown ? filteredPurchases : filteredItems
+    const open = purchasesShown ? selectedPurchaseId : selectedId
+    const at = rows.findIndex((row) => row.id === open)
+    if (open && at >= 0) neighbourRef.current = { of: open, id: (rows[at + 1] ?? rows[at - 1])?.id }
+    else if (open && neighbourRef.current?.of !== open) neighbourRef.current = null
+  }, [filter, filteredPurchases, filteredItems, selectedPurchaseId, selectedId])
   const revealDetails = useCallback(() => {
-    scrollIntoViewWhenStacked(previewRef.current, 'start')
+    if (!window.matchMedia(STACKED_QUERY).matches) return
+    requestAnimationFrame(() => {
+      const preview = previewTopRef.current
+      if (!preview) return
+      // Under a short list the preview already starts in the upper half of the
+      // window: it is in view, so only the focus moves and the list stays.
+      const { top } = preview.getBoundingClientRect()
+      if (top < 0 || top > window.innerHeight / 2) goTo(preview, 'start')
+      else preview.focus({ preventScroll: true })
+    })
   }, [])
   const backToList = useCallback(() => {
-    const row = listRef.current?.querySelector<HTMLElement>('[aria-current="true"]')
-    scrollIntoViewWhenStacked(row ?? listRef.current, 'center')
-    row?.focus({ preventScroll: true })
+    const rows = [...(listRef.current?.querySelectorAll<HTMLElement>('[data-row-id]') ?? [])]
+    const row =
+      rows.find((r) => r.getAttribute('aria-current') === 'true') ??
+      rows.find((r) => r.dataset.rowId === neighbourRef.current?.id)
+    if (row) goTo(row, 'center')
+    else if (listRef.current) goTo(listRef.current, 'start')
   }, [])
+  // From the lines outside the list. The document can be gone since: the page
+  // moves to the preview only once there is something in it.
+  const openFromLog = (id: string) => {
+    void handleSelect(id).then((opened) => { if (opened) revealDetails() })
+  }
 
   // ── Render ─────────────────────────────────────────────────
 
@@ -1617,7 +1666,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
       </header>
 
       {/* Mailed files that were not saved, and why (the Inkorg page shows the same line). */}
-      <UnsavedArrivalsLine className="mx-4 mt-3" onOpenItem={(id) => { void handleSelect(id); revealDetails() }} />
+      <UnsavedArrivalsLine className="mx-4 mt-3" onOpenItem={openFromLog} />
       {routedToArkiv.length > 0 && (
         <div className="mx-4 mt-3">
           <AttnLine action={arkivSection ? { label: tArkiv('underlag_routed_open'), href: '/arkiv' } : undefined}>
@@ -1714,7 +1763,7 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
                         key={mail.event_id}
                         mail={mail}
                         domain={inboxAddress.address.split('@')[1] ?? ''}
-                        onOpenItem={handleSelect}
+                        onOpenItem={openFromLog}
                       />
                     ))}
                   </ul>
@@ -1758,8 +1807,12 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
           sit side-by-side as three panes. */}
       <div className="xl:flex-1 grid grid-cols-1 xl:grid-cols-[280px_minmax(0,1fr)_340px] xl:min-h-0 xl:overflow-hidden">
         {/* List: flows naturally below xl; bounded with internal scroll at xl+ */}
-        <aside ref={listRef} className="border-b xl:border-b-0 xl:border-r bg-muted/20 pt-3 xl:overflow-y-auto xl:block">
-          {items.length > 0 && (
+        <aside
+          ref={listRef}
+          tabIndex={-1}
+          className="border-b xl:border-b-0 xl:border-r bg-muted/20 pt-3 xl:overflow-y-auto xl:block outline-none"
+        >
+          {(hasAnyItem || listsPurchases) && (
             <div className="px-3 pb-3 space-y-2 border-b">
               <div className="relative">
                 <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
@@ -1828,11 +1881,11 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
               </div>
             </div>
           )}
-          {itemsUnknown ? (
+          {itemsUnknown && !listsPurchases ? (
             // The list read failed. "Inkorgen är tom" would be a claim we
             // cannot back: a mailed-in invoice may be sitting there unread.
             <LoadError className="px-4" title={t('items_load_failed')} onRetry={() => { void fetchItems() }} />
-          ) : !hasAnyItem ? (
+          ) : !hasAnyItem && !listsPurchases ? (
             // On desktop the preview pane is always visible alongside this
             // column, so showing the onboarding card here would duplicate it.
             // Below xl the panes stack into one feed, so the sibling preview
@@ -1865,8 +1918,11 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
             // trigger above still shows the unsearched count, so the page
             // would claim every purchase has its underlag while the button
             // beside it reads 50. No hits is one muted line; a handled queue
-            // says so with the green check.
-            searchTerm.trim() !== '' ? (
+            // says so with the green check. Purchases that could not be read
+            // are neither.
+            listsPurchases && purchasesUnknown ? (
+              <LoadError className="px-4" title={t('purchases_load_failed')} onRetry={() => { void fetchPurchases() }} />
+            ) : searchTerm.trim() !== '' ? (
               <div className="flex flex-wrap items-center gap-x-3 px-4 py-3 text-[13px] text-muted-foreground">
                 <span data-ph-mask="">{`Inga träffar på ”${searchTerm.trim()}”.`}</span>
                 <Button variant="link" onClick={() => setSearchTerm('')}>
@@ -1895,7 +1951,6 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
                       selected={p.id === selectedPurchaseId}
                       onClick={() => {
                         setSelectedPurchaseId(p.id)
-                        setSelectedId(null)
                         revealDetails()
                       }}
                     />
@@ -1919,27 +1974,30 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
           )}
         </aside>
 
-        {/* Document preview (hero). When the inbox is empty there is nothing
-            to preview and no row can be selected, so below xl (stacked feed)
-            this pane is hidden: the list's compact onboarding card is the
-            single onboarding surface, avoiding a duplicated card. */}
-        <main
-          ref={previewRef}
-          className={cn(
-            'xl:overflow-hidden bg-muted/10 relative xl:block min-h-[55vh] xl:min-h-0 scroll-mt-2',
-            !hasAnyItem && 'hidden xl:block'
-          )}
-        >
-          {(selected || selectedPurchase) && (
-            // Stacked below xl, the list is above this pane: the way back to
-            // it, to the row this document was opened from.
-            <div className="xl:hidden border-b px-2 py-1.5">
+        {/* Stacked below xl, the list is above the preview: the way back to
+            it. A row of its own, since the preview fills its pane's height:
+            inside the pane it pushed the preview down over the fields. */}
+        <div ref={previewTopRef} tabIndex={-1} className="xl:hidden bg-muted/10 scroll-mt-2 outline-none">
+          {hasOpenDetail && (
+            <div className="border-b px-2 py-1.5">
               <Button variant="ghost" size="default" onClick={backToList}>
                 <ArrowUpIcon className="h-3.5 w-3.5 mr-1.5" />
                 {t('back_to_list')}
               </Button>
             </div>
           )}
+        </div>
+
+        {/* Document preview (hero). With an empty inbox and nothing open this
+            pane is hidden below xl (stacked feed): the list's compact
+            onboarding card is the single onboarding surface, avoiding a
+            duplicated card. */}
+        <main
+          className={cn(
+            'xl:overflow-hidden bg-muted/10 relative xl:block min-h-[55vh] xl:min-h-0',
+            !hasAnyItem && !hasOpenDetail && 'hidden xl:block'
+          )}
+        >
           {selectedPurchase ? (
             // There is no file to show, so the pane says why and then offers
             // the one thing that resolves it. Telling somebody a document is
@@ -2049,13 +2107,13 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
 
         {/* Fields rail. Below xl it stacks below the preview as part of the
             single vertical feed (top border for separation). At xl+ it's the
-            third pane with a left border. With an empty inbox no row can be
-            selected, so below xl it is hidden to keep the stacked empty state
-            to just the list column. */}
+            third pane with a left border. With an empty inbox and nothing
+            open it is hidden below xl to keep the stacked empty state to just
+            the list column. */}
         <aside
           className={cn(
             'border-t xl:border-t-0 xl:border-l xl:overflow-y-auto pt-4 xl:block pb-4',
-            !hasAnyItem && 'hidden xl:block'
+            !hasAnyItem && !hasOpenDetail && 'hidden xl:block'
           )}
         >
           {selectedPurchase ? (
@@ -2068,7 +2126,12 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
               arkivQuestion={selected.document_id ? questionForDocument(arkivQuestions, selected.document_id) : null}
               onArkivMore={(q) => setArkivDecision(decisionDocumentFor(q))}
               onArkivAnswered={() => void fetchArkivQuestions()}
-              onDelete={() => handleDelete(selected.id)}
+              onDelete={() => {
+                // Stacked, the list above is all that is left.
+                void handleDelete(selected.id).then((removed) => {
+                  if (removed && window.matchMedia(STACKED_QUERY).matches) backToList()
+                })
+              }}
               onBookDirect={() => {
                 setBookDirectRead((n) => n + 1)
                 setBookDirectOpen(true)
@@ -2502,6 +2565,7 @@ function InboxRow({
         type="button"
         onClick={onClick}
         disabled={isPlaceholder}
+        data-row-id={item.id}
         aria-current={selected ? 'true' : undefined}
         className={cn(
           'flex-1 text-left px-3 py-2 flex flex-col gap-0.5 min-w-0',
@@ -2759,6 +2823,7 @@ function PurchaseRow({
       <button
         type="button"
         onClick={onClick}
+        data-row-id={purchase.id}
         aria-current={selected ? 'true' : undefined}
         className={cn(
           'w-full text-left px-3 py-2 border-b transition-colors',
